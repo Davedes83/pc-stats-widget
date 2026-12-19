@@ -1,0 +1,24 @@
+{
+  "KPlugin": {
+    "Id": "org.pcstats.dashboard",
+    "Name": "PC Stats Dashboard",
+    "Description": "Professional desktop dashboard showing CPU (per-core load, frequency, package/core temperatures), memory and swap, NVMe storage usage and temperature, network throughput, fan, battery and top processes by memory. Data is sampled every few seconds by an bundled Python/psutil helper.",
+    "License": "GPL-2.0+",
+    "Category": "System Information",
+    "Icon": "utilities-system-monitor",
+    "Authors": [
+      {
+        "Name": "Dave Des",
+        "Email": "davedes@localhost"
+      }
+    ],
+    "Version": "1.0.6",
+    "EnabledByDefault": false,
+    "FormFactors": [
+      "desktop"
+    ]
+  },
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "X-Plasma-Provides": [],
+  "X-Plasma-Remote": false
+}
