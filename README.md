@@ -1,7 +1,5 @@
 # PC Stats Dashboard — Plasma 6 desktop widget
 
-![PC Stats Dashboard Preview](https://raw.githubusercontent.com/Davedes83/pc-stats-widget/main/preview.png)
-
 A professional, dark-glass desktop widget showing live PC statistics on KDE
 Plasma 6 (developed and tested on CachyOS, Plasma 6.8.4, Wayland).
 
