@@ -1,90 +1,108 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
-# PC Stats Dashboard — sampler (stats.py)
-# Runs once per poll, prints one line of JSON. CPU is sampled over ~0.35 s
-# with psutil.cpu_percent; network/disk rates are deltas over the same window.
-# All readings degrade gracefully to — / null instead of breaking.
+"""PC stats sampler for the PC Stats Dashboard plasmoid.
 
+Prints exactly one line of JSON with current CPU / memory / disk /
+network / temperature / fan / battery readings, plus top processes
+by memory.  Rates (network, disk IO) are measured over the short
+CPU-sampling interval (~0.35 s) so the values are real and current
+instead of averages since boot.
+
+Requires python3 + psutil (both present on CachyOS by default on
+this machine).  Temperature/fan reads fall back to plain sysfs
+hwmon files when psutil cannot provide them.  Never raises: any
+failing section is reported as null so the widget keeps rendering.
+"""
 import json
+import os
 import platform
 import re
 import socket
+import subprocess
 import sys
 import time
 
 try:
     import psutil
-except Exception:
+except Exception:  # pragma: no cover - psutil is present on target
     psutil = None
 
 
 # ---------------------------------------------------------------- helpers
 def _short_cpu_model():
     try:
-        with open("/proc/cpuinfo") as f:
-            for line in f:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
                 if line.startswith("model name"):
-                    model = line.split(":", 1)[1].strip()
-                    model = re.sub(r"\s+", " ", model)
-                    model = re.sub(
-                        r"(Intel|AMD|AuthenticAMD|GenuineIntel)\s*", "", model, flags=re.I
-                    )
-                    model = re.sub(r"\s*\(R\)|\(TM\)", "", model)
-                    model = re.sub(r"\s+CPU\s+", " ", model)
-                    return model.strip()[:60]
+                    name = line.split(":", 1)[1].strip()
+                    name = name.replace("(R)", "").replace("(TM)", "")
+                    name = re.sub(r"\s*CPU @ .*", "", name)
+                    return re.sub(r"\s+", " ", name).strip()
     except Exception:
         pass
-    return platform.processor() or platform.machine()
+    return platform.processor() or "CPU"
 
 
 def _gpu_name():
+    """Resolve once, then cache in /tmp (lspci every poll is wasteful)."""
+    cache = "/tmp/pcstats-gpu.txt"
     try:
-        import subprocess
-        out = subprocess.check_output(
-            ["lspci", "-d", "::0300", "-mm"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        for line in out.splitlines():
-            parts = [p.strip('"') for p in line.split('" "')]
-            if len(parts) >= 4:
-                return parts[3]
+        with open(cache) as fh:
+            name = fh.read().strip()
+            if name:
+                return name
     except Exception:
         pass
-    return None
+    name = "GPU"
+    try:
+        out = subprocess.run(
+            ["lspci"], capture_output=True, text=True, timeout=3
+        ).stdout
+        for line in out.splitlines():
+            if "VGA compatible controller" in line or "3D controller" in line:
+                name = line.split(":", 2)[-1].strip()
+                name = re.sub(r"\s*\(rev .*\)\s*$", "", name)
+                name = name.replace("Intel Corporation", "Intel")
+                name = re.sub(r"\s+", " ", name).strip()
+                break
+    except Exception:
+        pass
+    try:
+        with open(cache, "w") as fh:
+            fh.write(name)
+    except Exception:
+        pass
+    return name
 
 
 def _temps_sysfs():
-    """Fallback when psutil.sensors_temperatures() returns nothing."""
+    """Fallback: read hwmon directly -> {chip: [(label, celsius), ...]}"""
     out = {}
+    base = "/sys/class/hwmon"
     try:
-        import os
-        base = "/sys/class/hwmon"
-        if os.path.isdir(base):
-            for d in os.listdir(base):
-                path = os.path.join(base, d)
-                try:
-                    with open(os.path.join(path, "name")) as f:
-                        name = f.read().strip()
-                except Exception:
-                    name = d
-                entries = []
-                for f in os.listdir(path):
-                    if f.startswith("temp") and f.endswith("_input"):
-                        label = f[:-6]
-                        lpath = os.path.join(path, label + "_label")
-                        try:
-                            val = int(open(os.path.join(path, f)).read().strip()) / 1000.0
-                        except Exception:
-                            continue
-                        try:
-                            with open(lpath) as lf:
-                                label = lf.read().strip()
-                        except Exception:
-                            pass
-                        entries.append((label, val))
-                if entries:
-                    out[name] = entries
+        for chip in sorted(os.listdir(base)):
+            cdir = os.path.join(base, chip)
+            try:
+                with open(os.path.join(cdir, "name")) as fh:
+                    cname = fh.read().strip()
+            except Exception:
+                continue
+            entries = []
+            for fn in sorted(os.listdir(cdir)):
+                if fn.startswith("temp") and fn.endswith("_input"):
+                    tag = fn[: -len("_input")]
+                    try:
+                        with open(os.path.join(cdir, fn)) as fh:
+                            val = int(fh.read().strip()) / 1000.0
+                        label = ""
+                        lpath = os.path.join(cdir, tag + "_label")
+                        if os.path.exists(lpath):
+                            with open(lpath) as fh:
+                                label = fh.read().strip()
+                        entries.append((label, round(val, 1)))
+                    except Exception:
+                        continue
+            if entries:
+                out[cname] = entries
     except Exception:
         pass
     return out

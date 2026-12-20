@@ -21,10 +21,10 @@ PlasmoidItem {
     Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
     Plasmoid.title: i18n("PC Stats")
     toolTipSubText: root.ready
-        ? i18nc("CPU and memory usage", "CPU %1% \u00b7 Memory %2%",
+        ? i18nc("CPU and memory usage", "CPU %1% · Memory %2%",
                 Math.round(root.stats.cpu_percent || 0),
                 Math.round((root.stats.mem || {}).percent || 0))
-        : i18n("Collecting statistics\u2026")
+        : i18n("Collecting statistics…")
 
     // ------------------------------------------------------------- state
     property var stats: ({})
@@ -55,7 +55,7 @@ PlasmoidItem {
     // ------------------------------------------------------------- formatting
     function fmtBytes(bytes) {
         if (bytes === null || bytes === undefined || bytes < 0)
-            return "\u2014";
+            return "—";
         const units = ["B", "KiB", "MiB", "GiB", "TiB"];
         let v = Number(bytes), i = 0;
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
@@ -87,15 +87,15 @@ PlasmoidItem {
     }
 
     function fmtFreq(mhz) {
-        if (!mhz) return "\u2014";
+        if (!mhz) return "—";
         return mhz >= 1000 ? (mhz / 1000).toFixed(2).replace(/\.?0+$/, "") + " GHz"
                            : Math.round(mhz) + " MHz";
     }
 
     function fmtTemp(celsius) {
-        if (celsius === null || celsius === undefined) return "\u2014";
+        if (celsius === null || celsius === undefined) return "—";
         const v = root.tempUnit === "F" ? celsius * 9 / 5 + 32 : celsius;
-        return Math.round(v) + "\u00b0";
+        return Math.round(v) + "°";
     }
 
     function tempColor(celsius) {
@@ -235,7 +235,7 @@ PlasmoidItem {
 
     Plasmoid.contextualActions: [
         PlasmaCore.Action {
-            text: i18n("Open System Monitor\u2026")
+            text: i18n("Open System Monitor…")
             icon.name: "utilities-system-monitor"
             onTriggered: Plasmoid.openSystemMonitor()
         }
@@ -289,98 +289,203 @@ PlasmoidItem {
     component Divider: Rectangle {
         Layout.fillWidth: true
         implicitHeight: 1
-        color: Qt.alpha(root.colText, 0.1)
+        color: "#10FFFFFF"
     }
 
-    // ----------------------------------------------------------- layout
-    Rectangle {
-        id: fullRepresentation
-        anchors.fill: parent
-        radius: Kirigami.Units.mediumSpacing
-        // Dark glass card
-        color: Qt.rgba(0.04, 0.05, 0.08, 0.92)
-        border.color: Qt.alpha(root.colText, 0.08)
+    component Sparkline: Canvas {
+        property var values: []
+        property color line: root.colCpu
+        Layout.fillWidth: true
+        Layout.preferredHeight: 44
+        Layout.minimumHeight: 34
+        onValuesChanged: requestPaint()
+        onPaint: {
+            const ctx = getContext("2d");
+            ctx.resetTransform();
+            ctx.clearRect(0, 0, width, height);
+            // gridlines at 25 / 50 / 75%
+            ctx.strokeStyle = "rgba(255,255,255,0.06)";
+            ctx.lineWidth = 1;
+            for (let g = 1; g <= 3; g++) {
+                const y = height - (height * g / 4);
+                ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
+            }
+            if (!values || values.length < 2)
+                return;
+            const stepX = width / 59; // fixed window: history is last 60 samples
+            const pts = values.map((v, i) => {
+                const x = width - (values.length - 1 - i) * stepX;
+                const y = height - Math.max(0, Math.min(100, v)) / 100 * (height - 4) - 2;
+                return [x, y];
+            });
+            // filled area
+            const grad = ctx.createLinearGradient(0, 0, 0, height);
+            grad.addColorStop(0, Qt.rgba(line.r, line.g, line.b, 0.38));
+            grad.addColorStop(1, Qt.rgba(line.r, line.g, line.b, 0.02));
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0], height);
+            pts.forEach(p => ctx.lineTo(p[0], p[1]));
+            ctx.lineTo(pts[pts.length - 1][0], height);
+            ctx.closePath();
+            ctx.fillStyle = grad;
+            ctx.fill();
+            // line
+            ctx.beginPath();
+            pts.forEach((p, i) => i === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1]));
+            ctx.strokeStyle = line;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            // last point dot
+            const last = pts[pts.length - 1];
+            ctx.beginPath();
+            ctx.arc(last[0], last[1], 2.6, 0, Math.PI * 2);
+            ctx.fillStyle = line;
+            ctx.fill();
+        }
+    }
+
+    component SectionHead: RowLayout {
+        property string icon: ""
+        property string title: ""
+        property string rightText: ""
+        property color rightColor: root.colText
+        property string rightFont: root.monoFont
+        spacing: 7
+        Kirigami.Icon {
+            source: parent.icon
+            implicitWidth: 16
+            implicitHeight: 16
+            visible: parent.icon !== ""
+        }
+        Label {
+            text: parent.title
+            font.pixelSize: 11
+            color: root.colText
+        }
+        Item { Layout.fillWidth: true }
+        MonoText {
+            text: parent.rightText
+            font.family: parent.rightFont
+            font.pixelSize: 12
+            font.bold: true
+            color: parent.rightColor
+            visible: parent.rightText !== ""
+        }
+    }
+
+    component TempChip: Rectangle {
+        property string label: ""
+        property string value: "—"
+        property color valueColor: root.colText
+        Layout.fillWidth: true
+        implicitHeight: 48
+        radius: 10
+        color: "#07FFFFFF"
+        border.color: "#10FFFFFF"
         border.width: 1
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 7
+            spacing: 2
+            Label {
+                Layout.alignment: Qt.AlignHCenter
+                text: parent.parent.label
+            }
+            MonoText {
+                Layout.alignment: Qt.AlignHCenter
+                text: parent.parent.value
+                font.pixelSize: 14
+                font.bold: true
+                color: parent.parent.valueColor
+            }
+        }
+    }
+
+    // ============================================================= dashboard
+    fullRepresentation: Item {
+        id: dash
+        implicitWidth: 392
+        implicitHeight: 598
+        Layout.minimumWidth: 340
+        Layout.minimumHeight: 500
+        Layout.preferredWidth: 392
+        Layout.preferredHeight: 598
+
+        // ---- card background
+        Rectangle {
+            id: card
+            anchors.fill: parent
+            radius: 18
+            clip: true
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#F21B2029" }
+                GradientStop { position: 0.55; color: "#F2141822" }
+                GradientStop { position: 1.0; color: "#F510131A" }
+            }
+            border.color: "#3A4358"
+            border.width: 1
+        }
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: Kirigami.Units.smallSpacing
-            spacing: Kirigami.Units.smallSpacing
+            anchors.margins: 16
+            spacing: 8
+            clip: true // content must never paint outside the card margins
 
-            // ============ HEADER ============
+            // ---------- header
             RowLayout {
                 Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-
-                Rectangle {
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: Kirigami.Units.gridUnit * 5.5
-                    implicitHeight: Kirigami.Units.gridUnit * 5.5
-                    radius: Kirigami.Units.smallSpacing
-                    color: Qt.alpha(root.colCpu, 0.15)
-                    border.color: Qt.alpha(root.colCpu, 0.3)
-                    border.width: 1
-
-                    Kirigami.Icon {
-                        anchors.centerIn: parent
-                        source: "utilities-system-monitor"
-                        color: root.colCpu
-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                    }
-                }
-
+                spacing: 10
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 0
-
+                    spacing: 1
                     RowLayout {
-                        Layout.fillWidth: true
-                        PlasmaComponents3.Label {
-                            Layout.fillWidth: true
-                            text: root.stats.host || i18n("Unknown")
-                            font.family: root.uiFont
-                            font.bold: true
-                            font.pixelSize: 13
-                            color: root.colText
-                            elide: Text.ElideRight
+                        spacing: 6
+                        Rectangle {
+                            Layout.preferredWidth: 7
+                            Layout.preferredHeight: 7
+                            radius: 3.5
+                            color: root.colGood
+                            SequentialAnimation on opacity {
+                                loops: Animation.Infinite
+                                NumberAnimation { to: 0.35; duration: 900 }
+                                NumberAnimation { to: 1.0; duration: 900 }
+                            }
                         }
-                        PlasmaComponents3.Label {
-                            text: root.stats.gpu_name || ""
-                            font.family: root.uiFont
-                            font.pixelSize: 10
-                            color: root.colSubtle
-                            elide: Text.ElideRight
-                        }
+                        Label { text: i18n("SYSTEM MONITOR") }
                     }
-
-                    PlasmaComponents3.Label {
+                    Text {
                         Layout.fillWidth: true
-                        text: root.stats.cpu_model || ""
+                        text: (root.stats.host || "PC Stats")
                         font.family: root.uiFont
-                        font.pixelSize: 10
-                        color: root.colFaint
+                        font.pixelSize: 17
+                        font.bold: true
+                        color: root.colText
+                        elide: Text.ElideRight
+                    }
+                    SubText {
+                        Layout.fillWidth: true
+                        text: ((root.stats.cpu_model || "") + "  ·  "
+                               + root.fmtUptime(root.stats.uptime_sec || 0) + " up")
                         elide: Text.ElideRight
                     }
                 }
-
                 ColumnLayout {
-                    Layout.alignment: Qt.AlignRight | Qt.AlignTop
                     spacing: 0
-
-                    PlasmaComponents3.Label {
+                    Label {
                         Layout.alignment: Qt.AlignRight
-                        text: root.ready ? i18n("Uptime: %1", root.fmtUptime(root.stats.uptime_sec)) : i18n("Loading\u2026")
-                        font.family: root.monoFont
-                        font.pixelSize: 10
-                        color: root.colSubtle
+                        text: i18n("LOAD AVG")
                     }
-
-                    PlasmaComponents3.Label {
+                    MonoText {
                         Layout.alignment: Qt.AlignRight
-                        text: root.ready ? i18n("Load: %1 / %2 / %3",
-                            root.stats.load[0], root.stats.load[1], root.stats.load[2]) : ""
-                        font.family: root.monoFont
+                        text: (((root.stats.load || [0])[0]) || 0).toFixed(2)
+                        font.pixelSize: 15
+                        font.bold: true
+                    }
+                    MonoText {
+                        Layout.alignment: Qt.AlignRight
+                        text: (((root.stats.load || [0,0,0])[1] || 0).toFixed(2) + " · "
+                               + (((root.stats.load || [0,0,0])[2] || 0).toFixed(2)) + "  5m · 15m")
                         font.pixelSize: 9
                         color: root.colFaint
                     }
@@ -389,639 +494,473 @@ PlasmoidItem {
 
             Divider {}
 
-            // ============ CPU ============
+            // ---------- CPU
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-
+                spacing: 7
                 RowLayout {
                     Layout.fillWidth: true
-                    Label { text: i18n("CPU") }
-                    PlasmaComponents3.Label {
+                    spacing: 7
+                    Kirigami.Icon { source: "cpu"; implicitWidth: 16; implicitHeight: 16 }
+                    Label { text: i18n("CPU"); font.pixelSize: 11; color: root.colText }
+                    MonoText {
                         Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignRight
-                        text: root.ready ? i18n("%1% overall", root.stats.cpu_percent.toFixed(1)) : "\u2014"
-                        font.family: root.monoFont
-                        color: root.colCpu
+                        text: root.stats.cpu_model || ""
+                        font.pixelSize: 10
+                        color: root.colFaint
+                        elide: Text.ElideRight
                     }
-                }
-
-                // Sparkline + freq row
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.mediumSpacing
-
-                    // Sparkline (last 60 samples)
-                    Item {
-                        id: sparkline
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: Kirigami.Units.gridUnit * 5
-                        implicitHeight: Kirigami.Units.gridUnit * 5
-                        visible: root.cpuHistory.length > 1
-
-                        Canvas {
-                            anchors.fill: parent
-                            onPaint: {
-                                const ctx = getContext("2d");
-                                ctx.clearRect(0, 0, width, height);
-                                const h = root.cpuHistory;
-                                if (h.length < 2) return;
-                                ctx.strokeStyle = root.colCpu;
-                                ctx.lineWidth = 1.5;
-                                ctx.lineCap = "round";
-                                ctx.lineJoin = "round";
-                                ctx.beginPath();
-                                const step = width / (h.length - 1);
-                                for (let i = 0; i < h.length; i++) {
-                                    const x = i * step;
-                                    const y = height - (h[i] / 100) * height;
-                                    if (i === 0) ctx.moveTo(x, y);
-                                    else ctx.lineTo(x, y);
-                                }
-                                ctx.stroke();
-
-                                // fill gradient
-                                const grad = ctx.createLinearGradient(0, 0, 0, height);
-                                grad.addColorStop(0, Qt.rgba(0x38/255, 0xBD/255, 0xF8/255, 0.15));
-                                grad.addColorStop(1, Qt.rgba(0x38/255, 0xBD/255, 0xF8/255, 0.0));
-                                ctx.fillStyle = grad;
-                                ctx.lineTo(width, height);
-                                ctx.lineTo(0, height);
-                                ctx.closePath();
-                                ctx.fill();
-                            }
-                        }
-                    }
-
-                    // Frequency info
                     ColumnLayout {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 18
                         spacing: 0
-
-                        PlasmaComponents3.Label {
-                            Layout.fillWidth: true
-                            text: root.stats.cpu_freq ? i18n("Freq: %1 / %2 max",
-                                root.fmtFreq(root.stats.cpu_freq.current), root.fmtFreq(root.stats.cpu_freq.max)) : "\u2014"
-                            font.family: root.monoFont
-                            font.pixelSize: 9
-                            color: root.colSubtle
+                        MonoText {
+                            Layout.alignment: Qt.AlignRight
+                            text: Math.round(root.stats.cpu_percent || 0) + "%"
+                            font.pixelSize: 19
+                            font.bold: true
+                            color: root.loadColor(root.stats.cpu_percent || 0)
                         }
-                        PlasmaComponents3.Label {
-                            Layout.fillWidth: true
-                            text: i18n("%1C / %2T", root.stats.cpu_physical, root.stats.cpu_logical)
-                            font.family: root.monoFont
+                        MonoText {
+                            Layout.alignment: Qt.AlignRight
+                            text: root.fmtFreq((root.stats.cpu_freq || {}).current)
                             font.pixelSize: 9
                             color: root.colFaint
                         }
                     }
                 }
 
-                // Per-core bars
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
-                    Repeater {
-                        model: root.cpuDisplay
-                        delegate: RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Kirigami.Units.smallSpacing
+                Sparkline {
+                    id: cpuGraph
+                    line: root.colCpu
+                    values: root.cpuHistory
+                }
 
-                            PlasmaComponents3.Label {
-                                Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
-                                text: "C" + index
-                                font.family: root.monoFont
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: 4
+                    columnSpacing: 12
+                    rowSpacing: 5
+                    Repeater {
+                        model: root.cpuDisplay.length ? root.cpuDisplay : (root.stats.cpu_percpu || [])
+                        delegate: RowLayout {
+                            required property int index
+                            required property real modelData
+                            spacing: 5
+                            MonoText {
+                                text: index
                                 font.pixelSize: 8
                                 color: root.colFaint
+                                Layout.preferredWidth: 12
                             }
-
                             Bar {
+                                Layout.fillWidth: true
                                 pct: modelData
                                 fill: root.loadColor(modelData)
                                 barHeight: 5
-                                Layout.fillWidth: true
                             }
-
-                            PlasmaComponents3.Label {
-                                Layout.preferredWidth: Kirigami.Units.gridUnit * 3.5
-                                text: modelData.toFixed(0) + "%"
-                                font.family: root.monoFont
-                                font.pixelSize: 8
-                                color: root.loadColor(modelData)
-                                horizontalAlignment: Text.AlignRight
-                            }
-                        }
-                    }
-                }
-
-                // CPU temps row
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-                    visible: root.stats.temps && root.stats.temps.cpu_package !== null
-
-                    Label { text: i18n("Package:") }
-                    PlasmaComponents3.Label {
-                        text: root.fmtTemp(root.stats.temps.cpu_package)
-                        font.family: root.monoFont
-                        color: root.tempColor(root.stats.temps.cpu_package)
-                    }
-                    Label { text: i18n("Cores:") }
-                    PlasmaComponents3.Label {
-                        text: root.stats.temps.cpu_cores.length > 0
-                            ? root.stats.temps.cpu_cores.map(function(v){return root.fmtTemp(v)}).join(", ")
-                            : "\u2014"
-                        font.family: root.monoFont
-                        font.pixelSize: 8
-                        color: root.colSubtle
-                    }
-                }
-            }
-
-            Divider {}
-
-            // ============ MEMORY ============
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: i18n("Memory") }
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignRight
-                        text: root.stats.mem ? i18n("%1 / %2 (%3%)",
-                            root.fmtBytes(root.stats.mem.used), root.fmtBytes(root.stats.mem.total), root.stats.mem.percent.toFixed(1)) : "\u2014"
-                        font.family: root.monoFont
-                        color: root.colMem
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    // Used bar
-                    Bar {
-                        pct: root.stats.mem ? root.stats.mem.percent : 0
-                        fill: root.colMem
-                        barHeight: 10
-                        Layout.fillWidth: true
-                    }
-
-                    PlasmaComponents3.Label {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 5
-                        text: root.stats.mem ? root.stats.mem.percent.toFixed(1) + "%" : "\u2014"
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colMem
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                // Cached / shared breakdown
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.mediumSpacing
-                    visible: root.stats.mem
-
-                    PlasmaComponents3.Label {
-                        text: i18n("Cached: %1", root.fmtBytes(root.stats.mem.cached))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colFaint
-                    }
-                    PlasmaComponents3.Label {
-                        text: i18n("Shared: %1", root.fmtBytes(root.stats.mem.shared))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colFaint
-                    }
-                    PlasmaComponents3.Label {
-                        text: i18n("Buffers: %1", root.fmtBytes(root.stats.mem.buffers))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colFaint
-                    }
-                }
-
-                // Swap
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-                    visible: root.stats.swap && root.stats.swap.total > 0
-
-                    Label { text: i18n("Swap:") }
-                    Bar {
-                        pct: root.stats.swap.percent
-                        fill: root.stats.swap.percent > 5 ? root.colWarn : root.colGood
-                        barHeight: 6
-                        Layout.fillWidth: true
-                    }
-                    PlasmaComponents3.Label {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 8
-                        text: root.fmtBytes(root.stats.swap.used) + " / " + root.fmtBytes(root.stats.swap.total)
-                            + " (" + root.stats.swap.percent.toFixed(1) + "%)"
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.stats.swap.percent > 5 ? root.colWarn : root.colGood
-                    }
-                }
-            }
-
-            Divider {}
-
-            // ============ STORAGE ============
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                visible: root.stats.disk
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: i18n("Storage (/)") }
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignRight
-                        text: i18n("%1 / %2 (%3%)",
-                            root.fmtBytes(root.stats.disk.used), root.fmtBytes(root.stats.disk.total), root.stats.disk.percent.toFixed(1))
-                        font.family: root.monoFont
-                        color: root.colText
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Bar {
-                        pct: root.stats.disk.percent
-                        fill: root.colText
-                        barHeight: 8
-                        Layout.fillWidth: true
-                    }
-
-                    PlasmaComponents3.Label {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 5
-                        text: root.stats.disk.percent.toFixed(1) + "%"
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colText
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                // IO rates + NVMe temp
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.mediumSpacing
-
-                    PlasmaComponents3.Label {
-                        text: i18n("R: %1  W: %2",
-                            root.fmtRate(root.stats.disk.read_bps), root.fmtRate(root.stats.disk.write_bps))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colSubtle
-                    }
-
-                    PlasmaComponents3.Label {
-                        visible: root.stats.temps && root.stats.temps.nvme !== null
-                        text: i18n("NVMe: %1", root.fmtTemp(root.stats.temps.nvme))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.tempColor(root.stats.temps.nvme)
-                    }
-                }
-            }
-
-            Divider {}
-
-            // ============ NETWORK ============
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                visible: root.stats.net && root.stats.net.iface
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: i18n("Network (%1)", root.stats.net.iface) }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.mediumSpacing
-
-                    PlasmaComponents3.Label {
-                        text: i18n("\u2193 %1", root.fmtRate(root.stats.net.down_bps))
-                        font.family: root.monoFont
-                        font.pixelSize: 10
-                        color: root.colGood
-                    }
-                    PlasmaComponents3.Label {
-                        text: i18n("\u2191 %1", root.fmtRate(root.stats.net.up_bps))
-                        font.family: root.monoFont
-                        font.pixelSize: 10
-                        color: root.colCpu
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.mediumSpacing
-
-                    PlasmaComponents3.Label {
-                        text: i18n("Total \u2193 %1", root.fmtBytes(root.stats.net.down_total))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colFaint
-                    }
-                    PlasmaComponents3.Label {
-                        text: i18n("Total \u2191 %1", root.fmtBytes(root.stats.net.up_total))
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.colFaint
-                    }
-                }
-            }
-
-            Divider {}
-
-            // ============ THERMALS ============
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                visible: root.stats.temps &&
-                       (root.stats.temps.cpu_package !== null ||
-                        root.stats.temps.pch !== null ||
-                        root.stats.temps.nvme !== null ||
-                        root.stats.temps.wifi !== null)
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: i18n("Thermals") }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    // CPU package
-                    Rectangle {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 9
-                        Layout.fillHeight: true
-                        radius: Kirigami.Units.smallSpacing
-                        color: Qt.alpha(root.tempColor(root.stats.temps.cpu_package), 0.15)
-                        border.color: Qt.alpha(root.tempColor(root.stats.temps.cpu_package), 0.3)
-                        border.width: 1
-
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: Kirigami.Units.smallSpacing
-                            spacing: 0
-
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: i18n("CPU Pkg")
-                                font.family: root.uiFont
-                                font.bold: true
-                                font.pixelSize: 8
-                                color: root.colFaint
-                                elide: Text.ElideRight
-                            }
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: root.fmtTemp(root.stats.temps.cpu_package)
-                                font.family: root.monoFont
-                                font.pixelSize: 14
-                                color: root.tempColor(root.stats.temps.cpu_package)
-                            }
-                        }
-                    }
-
-                    // PCH
-                    Rectangle {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 9
-                        Layout.fillHeight: true
-                        radius: Kirigami.Units.smallSpacing
-                        color: Qt.alpha(root.tempColor(root.stats.temps.pch), 0.15)
-                        border.color: Qt.alpha(root.tempColor(root.stats.temps.pch), 0.3)
-                        border.width: 1
-                        visible: root.stats.temps.pch !== null
-
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: Kirigami.Units.smallSpacing
-                            spacing: 0
-
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: i18n("PCH")
-                                font.family: root.uiFont
-                                font.bold: true
-                                font.pixelSize: 8
-                                color: root.colFaint
-                                elide: Text.ElideRight
-                            }
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: root.fmtTemp(root.stats.temps.pch)
-                                font.family: root.monoFont
-                                font.pixelSize: 14
-                                color: root.tempColor(root.stats.temps.pch)
-                            }
-                        }
-                    }
-
-                    // NVMe
-                    Rectangle {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 9
-                        Layout.fillHeight: true
-                        radius: Kirigami.Units.smallSpacing
-                        color: Qt.alpha(root.tempColor(root.stats.temps.nvme), 0.15)
-                        border.color: Qt.alpha(root.tempColor(root.stats.temps.nvme), 0.3)
-                        border.width: 1
-                        visible: root.stats.temps.nvme !== null
-
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: Kirigami.Units.smallSpacing
-                            spacing: 0
-
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: i18n("NVMe")
-                                font.family: root.uiFont
-                                font.bold: true
-                                font.pixelSize: 8
-                                color: root.colFaint
-                                elide: Text.ElideRight
-                            }
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: root.fmtTemp(root.stats.temps.nvme)
-                                font.family: root.monoFont
-                                font.pixelSize: 14
-                                color: root.tempColor(root.stats.temps.nvme)
-                            }
-                        }
-                    }
-
-                    // Fan
-                    Rectangle {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 9
-                        Layout.fillHeight: true
-                        radius: Kirigami.Units.smallSpacing
-                        color: Qt.alpha(root.colCpu, 0.15)
-                        border.color: Qt.alpha(root.colCpu, 0.3)
-                        border.width: 1
-                        visible: root.stats.fan_rpm !== null
-
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: Kirigami.Units.smallSpacing
-                            spacing: 0
-
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: i18n("Fan")
-                                font.family: root.uiFont
-                                font.bold: true
-                                font.pixelSize: 8
-                                color: root.colFaint
-                                elide: Text.ElideRight
-                            }
-                            PlasmaComponents3.Label {
-                                Layout.fillWidth: true
-                                text: root.stats.fan_rpm + " RPM"
-                                font.family: root.monoFont
-                                font.pixelSize: 14
-                                color: root.colCpu
-                            }
-                        }
-                    }
-                }
-            }
-
-            Divider {}
-
-            // ============ BATTERY ============
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                visible: root.stats.battery
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: i18n("Battery") }
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignRight
-                        text: root.stats.battery.plugged ? i18n("Charging") : i18n("Discharging")
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.stats.battery.plugged ? root.colGood : root.colSubtle
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Bar {
-                        pct: root.stats.battery.percent
-                        fill: root.stats.battery.percent < 20 ? root.colBad : (root.stats.battery.percent < 50 ? root.colWarn : root.colGood)
-                        barHeight: 12
-                        Layout.fillWidth: true
-                    }
-
-                    PlasmaComponents3.Label {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 6
-                        text: root.stats.battery.percent + "%"
-                            + (root.stats.battery.secsleft ? " " + root.fmtDuration(root.stats.battery.secsleft) : "")
-                        font.family: root.monoFont
-                        font.pixelSize: 9
-                        color: root.stats.battery.percent < 20 ? root.colBad : (root.stats.battery.percent < 50 ? root.colWarn : root.colGood)
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-            }
-
-            Divider {}
-
-            // ============ TOP PROCESSES ============
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                visible: root.showProcesses && root.topDisplay.length > 0
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: i18n("Top by Memory") }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 1
-                    Repeater {
-                        model: root.topDisplay
-                        delegate: RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Kirigami.Units.smallSpacing
-
-                            PlasmaComponents3.Label {
-                                Layout.preferredWidth: Kirigami.Units.gridUnit * 12
-                                text: modelData.name
-                                font.family: root.uiFont
+                            MonoText {
+                                text: Math.round(modelData) + "%"
                                 font.pixelSize: 9
-                                color: root.colText
-                                elide: Text.ElideRight
-                            }
-
-                            Bar {
-                                pct: modelData.mem_percent
-                                fill: root.colMem
-                                barHeight: 5
-                                Layout.fillWidth: true
-                            }
-
-                            PlasmaComponents3.Label {
-                                Layout.preferredWidth: Kirigami.Units.gridUnit * 6
-                                text: root.fmtBytes(modelData.rss) + " (" + modelData.mem_percent.toFixed(1) + "%)"
-                                font.family: root.monoFont
-                                font.pixelSize: 8
-                                color: root.colMem
+                                color: root.colSubtle
+                                Layout.preferredWidth: 28
                                 horizontalAlignment: Text.AlignRight
                             }
                         }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 16
+                    RowLayout {
+                        spacing: 6
+                        Label { text: i18n("PACKAGE") }
+                        MonoText {
+                            text: root.fmtTemp((root.stats.temps || {}).cpu_package)
+                            font.pixelSize: 12
+                            font.bold: true
+                            color: root.tempColor((root.stats.temps || {}).cpu_package)
+                        }
+                    }
+                    RowLayout {
+                        spacing: 6
+                        Label { text: i18n("FREQ") }
+                        MonoText {
+                            text: root.fmtFreq((root.stats.cpu_freq || {}).current)
+                                  + " / " + root.fmtFreq((root.stats.cpu_freq || {}).max)
+                            font.pixelSize: 12
+                            font.bold: true
+                        }
+                    }
+                    RowLayout {
+                        spacing: 6
+                        Label { text: i18n("THREADS") }
+                        MonoText {
+                            text: ((root.stats.cpu_physical || "–") + "C / "
+                                   + (root.stats.cpu_logical || "–") + "T")
+                            font.pixelSize: 12
+                            font.bold: true
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+            }
+
+            Divider {}
+
+            // ---------- memory
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 7
+                SectionHead {
+                    Layout.fillWidth: true
+                    icon: "memory"
+                    title: i18n("MEMORY")
+                    rightColor: root.colMem
+                    rightText: root.fmtBytes((root.stats.mem || {}).used)
+                               + " / " + root.fmtBytes((root.stats.mem || {}).total)
+                }
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: 8
+                    clip: true
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 4
+                        color: "#14FFFFFF"
+                    }
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: Math.max(0, Math.min(1, ((root.stats.mem || {}).percent || 0) / 100)) * parent.width
+                        radius: 4
+                        color: root.colMem
+                    }
+                    Rectangle {
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        x: Math.max(0, Math.min(1, ((root.stats.mem || {}).percent || 0) / 100)) * parent.width
+                        // Cap the cached segment so used + cached can never
+                        // exceed the track (they can sum to >100% in psutil
+                        // figures); clip on the parent is the safety net.
+                        width: Math.max(0, Math.min(
+                                1 - Math.max(0, Math.min(1, ((root.stats.mem || {}).percent || 0) / 100)),
+                                ((((root.stats.mem || {}).cached || 0)
+                                + ((root.stats.mem || {}).buffers || 0))
+                                / Math.max(1, (root.stats.mem || {}).total || 1)))) * parent.width
+                        color: Qt.rgba(0.65, 0.55, 0.98, 0.28)
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 14
+                    SubText {
+                        text: i18n("Cached %1", root.fmtBytes((root.stats.mem || {}).cached))
+                        font.pixelSize: 10
+                    }
+                    SubText {
+                        text: i18n("Shared %1", root.fmtBytes((root.stats.mem || {}).shared))
+                        font.pixelSize: 10
+                    }
+                    SubText {
+                        text: i18n("Swap %1 / %2",
+                                   root.fmtBytes((root.stats.swap || {}).used),
+                                   root.fmtBytes((root.stats.swap || {}).total))
+                        font.pixelSize: 10
+                        color: ((root.stats.swap || {}).used || 0) > 0 ? root.colWarn : root.colSubtle
+                    }
+                    Item { Layout.fillWidth: true }
+                    MonoText {
+                        text: Math.round((root.stats.mem || {}).percent || 0) + "%"
+                        font.pixelSize: 11
+                        font.bold: true
+                        color: root.colMem
                     }
                 }
             }
 
             Divider {}
 
-            // ============ FOOTER ============
+            // ---------- storage + network tiles
             RowLayout {
                 Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
+                spacing: 10
 
-                PlasmaComponents3.Label {
+                Rectangle {
                     Layout.fillWidth: true
-                    text: i18n("Kernel %1 \u00b7 Updated %2",
-                        root.stats.kernel || "",
-                        Qt.formatTime(new Date(root.stats.ts * 1000), "hh:mm:ss"))
-                    font.family: root.monoFont
-                    font.pixelSize: 8
-                    color: root.colFaint
-                }
-
-                PlasmaComponents3.ToolButton {
-                    icon.name: "utilities-system-monitor"
-                    onClicked: Plasmoid.openSystemMonitor()
-
-                    PlasmaComponents3.ToolTip {
-                        text: i18n("Open System Monitor")
+                    implicitHeight: 92
+                    radius: 12
+                    color: "#07FFFFFF"
+                    border.color: "#10FFFFFF"
+                    border.width: 1
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 11
+                        spacing: 5
+                        SectionHead {
+                            Layout.fillWidth: true
+                            icon: "drive-harddisk"
+                            title: i18n("STORAGE")
+                            rightText: root.fmtTemp((root.stats.temps || {}).nvme)
+                            rightColor: root.tempColor((root.stats.temps || {}).nvme)
+                        }
+                        RowLayout {
+                            spacing: 5
+                            MonoText {
+                                text: root.fmtBytes((root.stats.disk || {}).used)
+                                font.pixelSize: 15
+                                font.bold: true
+                            }
+                            MonoText {
+                                text: "/ " + root.fmtBytes((root.stats.disk || {}).total)
+                                font.pixelSize: 10
+                                color: root.colFaint
+                            }
+                            Item { Layout.fillWidth: true }
+                            MonoText {
+                                text: Math.round((root.stats.disk || {}).percent || 0) + "%"
+                                font.pixelSize: 11
+                                font.bold: true
+                                color: root.colGood
+                            }
+                        }
+                        Bar {
+                            Layout.fillWidth: true
+                            pct: (root.stats.disk || {}).percent || 0
+                            fill: root.colGood
+                        }
+                        MonoText {
+                            Layout.fillWidth: true
+                            text: "R " + root.fmtRate((root.stats.disk || {}).read_bps)
+                                  + "  ·  W " + root.fmtRate((root.stats.disk || {}).write_bps)
+                            font.pixelSize: 10
+                            color: root.colSubtle
+                            elide: Text.ElideRight
+                        }
                     }
                 }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: 92
+                    radius: 12
+                    color: "#07FFFFFF"
+                    border.color: "#10FFFFFF"
+                    border.width: 1
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 11
+                        spacing: 5
+                        SectionHead {
+                            Layout.fillWidth: true
+                            icon: "network-wireless"
+                            title: i18n("NETWORK")
+                            rightText: (root.stats.net || {}).iface || ""
+                            rightColor: root.colSubtle
+                        }
+                        RowLayout {
+                            spacing: 10
+                            RowLayout {
+                                spacing: 4
+                                Text {
+                                    text: "↓"
+                                    font.family: root.uiFont
+                                    font.pixelSize: 14
+                                    font.bold: true
+                                    color: root.colGood
+                                }
+                                MonoText {
+                                    text: root.fmtRate((root.stats.net || {}).down_bps)
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                }
+                            }
+                            RowLayout {
+                                spacing: 4
+                                Text {
+                                    text: "↑"
+                                    font.family: root.uiFont
+                                    font.pixelSize: 14
+                                    font.bold: true
+                                    color: root.colCpu
+                                }
+                                MonoText {
+                                    text: root.fmtRate((root.stats.net || {}).up_bps)
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                }
+                            }
+                        }
+                        MonoText {
+                            Layout.fillWidth: true
+                            text: "In " + root.fmtBytes((root.stats.net || {}).down_total)
+                                  + " · Out " + root.fmtBytes((root.stats.net || {}).up_total)
+                            font.pixelSize: 10
+                            color: root.colSubtle
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+            }
+
+            // ---------- thermals
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                TempChip {
+                    label: i18n("CPU")
+                    value: root.fmtTemp((root.stats.temps || {}).cpu_package)
+                    valueColor: root.tempColor((root.stats.temps || {}).cpu_package)
+                }
+                TempChip {
+                    label: i18n("PCH")
+                    value: root.fmtTemp((root.stats.temps || {}).pch)
+                    valueColor: root.tempColor((root.stats.temps || {}).pch)
+                }
+                TempChip {
+                    label: i18n("NVME")
+                    value: root.fmtTemp((root.stats.temps || {}).nvme)
+                    valueColor: root.tempColor((root.stats.temps || {}).nvme)
+                }
+                TempChip {
+                    label: i18n("FAN")
+                    value: (root.stats.fan_rpm === null || root.stats.fan_rpm === undefined)
+                           ? "—"
+                           : (root.stats.fan_rpm === 0 ? "Off"
+                                                       : root.stats.fan_rpm.toLocaleString() + " rpm")
+                    valueColor: root.colText
+                }
+            }
+
+            // ---------- battery
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 9
+                visible: root.stats.battery !== null && root.stats.battery !== undefined
+                Kirigami.Icon { source: "battery-full"; implicitWidth: 18; implicitHeight: 18 }
+                Label { text: i18n("BATTERY"); font.pixelSize: 11; color: root.colText }
+                Bar {
+                    Layout.fillWidth: true
+                    pct: (root.stats.battery || {}).percent || 0
+                    fill: ((root.stats.battery || {}).percent || 0) < 20 ? root.colBad
+                        : ((root.stats.battery || {}).percent || 0) < 50 ? root.colWarn
+                        : root.colGood
+                }
+                MonoText {
+                    text: ((root.stats.battery || {}).percent || 0) + "%"
+                          + (((root.stats.battery || {}).plugged)
+                             ? (((root.stats.battery || {}).percent || 0) >= 100 ? " · Full" : " · Charging")
+                             : " " + root.fmtDuration((root.stats.battery || {}).secsleft))
+                    font.pixelSize: 11
+                    font.bold: true
+                    color: root.colText
+                }
+            }
+
+            // ---------- top processes
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 5
+                visible: root.showProcesses
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 7
+                    Kirigami.Icon { source: "utilities-system-monitor"; implicitWidth: 15; implicitHeight: 15 }
+                    Label { text: i18n("TOP BY MEMORY"); font.pixelSize: 11; color: root.colText }
+                }
+                Repeater {
+                    model: root.topDisplay.length ? root.topDisplay : (root.stats.top || [])
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+                        MonoText {
+                            text: modelData.name
+                            font.pixelSize: 11
+                            color: "#D6DBE5"
+                            Layout.preferredWidth: 104
+                            elide: Text.ElideRight
+                        }
+                        Bar {
+                            Layout.fillWidth: true
+                            pct: Math.min(100, modelData.mem_percent * 3)
+                            fill: "#7C8DB0"
+                            barHeight: 5
+                        }
+                        MonoText {
+                            text: modelData.mem_percent.toFixed(1) + "%"
+                            font.pixelSize: 10
+                            color: root.colSubtle
+                            Layout.preferredWidth: 42
+                            horizontalAlignment: Text.AlignRight
+                        }
+                        MonoText {
+                            text: root.fmtBytes(modelData.rss)
+                            font.pixelSize: 10
+                            color: root.colFaint
+                            Layout.preferredWidth: 56
+                            horizontalAlignment: Text.AlignRight
+                        }
+                    }
+                }
+            }
+
+            Item { Layout.fillHeight: true }
+
+            Divider {}
+
+            // ---------- footer
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                MonoText {
+                    Layout.fillWidth: true
+                    text: "Linux " + (root.stats.kernel || "")
+                    font.pixelSize: 9
+                    color: root.colFaint
+                    elide: Text.ElideRight
+                }
+                MonoText {
+                    text: root.ready
+                          ? Qt.formatTime(new Date((root.stats.ts || 0) * 1000), "hh:mm:ss")
+                          : "—"
+                    font.pixelSize: 9
+                    color: root.colFaint
+                }
+                Text {
+                    text: i18n("System Monitor ↗")
+                    font.family: root.uiFont
+                    font.pixelSize: 10
+                    font.bold: true
+                    color: root.colCpu
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Plasmoid.openSystemMonitor()
+                    }
+                }
+            }
+        }
+
+        // ---- loading overlay
+        ColumnLayout {
+            anchors.centerIn: parent
+            spacing: 10
+            visible: !root.ready
+            Kirigami.Icon {
+                Layout.alignment: Qt.AlignCenter
+                source: "utilities-system-monitor"
+                implicitWidth: 36
+                implicitHeight: 36
+                SequentialAnimation on opacity {
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 0.3; duration: 700 }
+                    NumberAnimation { to: 1.0; duration: 700 }
+                }
+            }
+            SubText {
+                Layout.alignment: Qt.AlignCenter
+                text: i18n("Collecting statistics…")
             }
         }
     }
