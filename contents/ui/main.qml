@@ -65,7 +65,8 @@ PlasmoidItem {
     function fmtRate(bps) {
         if (bps === null || bps === undefined)
             return "0 B/s";
-        const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+        // binary units, matching fmtBytes (values are divided by 1024)
+        const units = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
         let v = Number(bps), i = 0;
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
         return (i === 0 ? Math.round(v) : v.toFixed(1)) + " " + units[i];
@@ -109,6 +110,20 @@ PlasmoidItem {
         if (pct >= 85) return root.colBad;
         if (pct >= 60) return root.colWarn;
         return root.colCpu;
+    }
+
+    function diskColor(pct) {
+        if (pct >= 90) return root.colBad;
+        if (pct >= 80) return root.colWarn;
+        return root.colGood;
+    }
+
+    // Breeze ships battery-000 … battery-100 (step 10), plus -charging
+    function batteryIcon(bat) {
+        if (!bat) return "battery-missing";
+        const step = Math.min(100, Math.max(0, Math.round((bat.percent || 0) / 10) * 10));
+        const name = "battery-" + ("00" + step).slice(-3);
+        return bat.plugged ? name + "-charging" : name;
     }
 
     // Exponential smoothing for anything drawn as a bar, plus sticky
@@ -163,22 +178,40 @@ PlasmoidItem {
     }
 
     // ------------------------------------------------------------- polling
-    function scriptPath() {
-        return Qt.resolvedUrl("../scripts/stats.py").toString().replace(/^file:\/\//, "");
+    // Shell-quoted, URL-decoded path to the sampler (safe with spaces).
+    readonly property string sampleCmd: {
+        const path = decodeURIComponent(
+            Qt.resolvedUrl("../scripts/stats.py").toString().replace(/^file:\/\//, ""));
+        return "python3 '" + path.replace(/'/g, "'\\''") + "'";
     }
+    property double fetchStarted: 0
 
     function poll() {
         if (root.fetching)
             return;
         root.fetching = true;
+        root.fetchStarted = Date.now();
         try {
             // For the executable engine the source name IS the command:
             // connecting the source runs it and delivers stdout/stderr.
-            executor.connectSource("python3 " + root.scriptPath());
+            executor.connectSource(root.sampleCmd);
         } catch (e) {
             root.fetching = false;
             console.warn("PC Stats: poll failed:", e);
         }
+    }
+
+    // Plasmoid.openSystemMonitor() only exists in KDE's own (C++) System
+    // Monitor applet, so a QML-only widget has to launch the app itself.
+    function openSystemMonitor() {
+        launcher.connectSource("kstart plasma-systemmonitor");
+    }
+
+    Plasma5Support.DataSource {
+        id: launcher
+        engine: "executable"
+        connectedSources: []
+        onNewData: (sourceName, data) => launcher.disconnectSource(sourceName)
     }
 
     Plasma5Support.DataSource {
@@ -222,13 +255,20 @@ PlasmoidItem {
         onTriggered: root.poll()
     }
 
-    // Never let a lost poll wedge the widget: if no data arrives within
-    // 6 s, clear the flag so the next tick can retry.
+    // Never let a hung poll wedge the widget.  The source must be
+    // disconnected too: while it stays connected, connectSource() with
+    // the same command is a no-op and no further polls would ever run.
     Timer {
-        interval: 6000
-        running: true
+        interval: 1000
+        running: root.fetching
         repeat: true
-        onTriggered: if (root.fetching) root.fetching = false
+        onTriggered: {
+            if (Date.now() - root.fetchStarted < 8000)
+                return;
+            console.warn("PC Stats: sampler timed out, retrying");
+            executor.connectedSources.slice().forEach(s => executor.disconnectSource(s));
+            root.fetching = false;
+        }
     }
 
     Component.onCompleted: root.poll()
@@ -237,7 +277,7 @@ PlasmoidItem {
         PlasmaCore.Action {
             text: i18n("Open System Monitor…")
             icon.name: "utilities-system-monitor"
-            onTriggered: Plasmoid.openSystemMonitor()
+            onTriggered: root.openSystemMonitor()
         }
     ]
 
@@ -721,13 +761,13 @@ PlasmoidItem {
                                 text: Math.round((root.stats.disk || {}).percent || 0) + "%"
                                 font.pixelSize: 11
                                 font.bold: true
-                                color: root.colGood
+                                color: root.diskColor((root.stats.disk || {}).percent || 0)
                             }
                         }
                         Bar {
                             Layout.fillWidth: true
                             pct: (root.stats.disk || {}).percent || 0
-                            fill: root.colGood
+                            fill: root.diskColor((root.stats.disk || {}).percent || 0)
                         }
                         MonoText {
                             Layout.fillWidth: true
@@ -753,7 +793,9 @@ PlasmoidItem {
                         spacing: 5
                         SectionHead {
                             Layout.fillWidth: true
-                            icon: "network-wireless"
+                            // predictable names: wlan0 / wlp2s0 = Wi-Fi
+                            icon: ((root.stats.net || {}).iface || "").startsWith("w")
+                                  ? "network-wireless" : "network-wired"
                             title: i18n("NETWORK")
                             rightText: (root.stats.net || {}).iface || ""
                             rightColor: root.colSubtle
@@ -837,7 +879,11 @@ PlasmoidItem {
                 Layout.fillWidth: true
                 spacing: 9
                 visible: root.stats.battery !== null && root.stats.battery !== undefined
-                Kirigami.Icon { source: "battery-full"; implicitWidth: 18; implicitHeight: 18 }
+                Kirigami.Icon {
+                    source: root.batteryIcon(root.stats.battery)
+                    implicitWidth: 18
+                    implicitHeight: 18
+                }
                 Label { text: i18n("BATTERY"); font.pixelSize: 11; color: root.colText }
                 Bar {
                     Layout.fillWidth: true
@@ -936,7 +982,7 @@ PlasmoidItem {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: Plasmoid.openSystemMonitor()
+                        onClicked: root.openSystemMonitor()
                     }
                 }
             }

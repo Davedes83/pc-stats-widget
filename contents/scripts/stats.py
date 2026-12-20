@@ -3,9 +3,13 @@
 
 Prints exactly one line of JSON with current CPU / memory / disk /
 network / temperature / fan / battery readings, plus top processes
-by memory.  Rates (network, disk IO) are measured over the short
-CPU-sampling interval (~0.35 s) so the values are real and current
-instead of averages since boot.
+by memory.
+
+CPU load and network / disk rates are deltas against the counters
+saved by the previous run (in $XDG_RUNTIME_DIR), so they cover the
+whole refresh interval and the script never has to sleep.  On the
+first run, or if the saved state is stale, it falls back to a short
+~0.35 s sampling window.
 
 Requires python3 + psutil (both present on CachyOS by default on
 this machine).  Temperature/fan reads fall back to plain sysfs
@@ -17,8 +21,8 @@ import os
 import platform
 import re
 import socket
-import subprocess
 import sys
+import tempfile
 import time
 
 try:
@@ -42,36 +46,75 @@ def _short_cpu_model():
     return platform.processor() or "CPU"
 
 
-def _gpu_name():
-    """Resolve once, then cache in /tmp (lspci every poll is wasteful)."""
-    cache = "/tmp/pcstats-gpu.txt"
+# State carried between runs.  $XDG_RUNTIME_DIR is per-user, mode 0700
+# and on tmpfs, so this is private and never touches the disk.
+_STATE_DIR = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+_STATE_FILE = os.path.join(_STATE_DIR, "pcstats-dashboard.json")
+_STATE_MIN_AGE = 0.25   # s: shorter windows are too noisy to use
+_STATE_MAX_AGE = 65.0   # s: refresh interval tops out at 30 s
+
+
+def _load_state():
     try:
-        with open(cache) as fh:
-            name = fh.read().strip()
-            if name:
-                return name
+        with open(_STATE_FILE) as fh:
+            state = json.load(fh)
+        age = time.monotonic() - float(state["t"])
+        if _STATE_MIN_AGE <= age <= _STATE_MAX_AGE:
+            return state
     except Exception:
         pass
-    name = "GPU"
+    return None
+
+
+def _save_state(state):
+    # write-then-rename so a concurrent reader never sees a partial file
     try:
-        out = subprocess.run(
-            ["lspci"], capture_output=True, text=True, timeout=3
-        ).stdout
-        for line in out.splitlines():
-            if "VGA compatible controller" in line or "3D controller" in line:
-                name = line.split(":", 2)[-1].strip()
-                name = re.sub(r"\s*\(rev .*\)\s*$", "", name)
-                name = name.replace("Intel Corporation", "Intel")
-                name = re.sub(r"\s+", " ", name).strip()
-                break
+        tmp = "%s.%d" % (_STATE_FILE, os.getpid())
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, _STATE_FILE)
     except Exception:
         pass
-    try:
-        with open(cache, "w") as fh:
-            fh.write(name)
-    except Exception:
-        pass
-    return name
+
+
+def _cpu_snapshot():
+    """Per-CPU [busy, total] jiffies, using psutil's own accounting."""
+    out = []
+    for t in psutil.cpu_times(percpu=True):
+        total = sum(t)
+        # guest time is already counted in user/nice on Linux
+        total -= getattr(t, "guest", 0) + getattr(t, "guest_nice", 0)
+        idle = t.idle + getattr(t, "iowait", 0)
+        out.append([total - idle, total])
+    return out
+
+
+def _cpu_percent(before, after):
+    pct = []
+    for (b0, t0), (b1, t1) in zip(before, after):
+        dt = t1 - t0
+        pct.append(round(max(0.0, min(100.0, (b1 - b0) / dt * 100)), 1) if dt > 0 else 0.0)
+    return pct
+
+
+_VIRTUAL_DISKS = ("loop", "zram", "ram", "dm-", "md")
+
+
+def _disk_snapshot():
+    """[read_bytes, write_bytes] summed over physical disks only.
+
+    psutil's aggregate already skips partitions but still counts zram
+    (swap on CachyOS) and loop devices, which aren't real disk IO.
+    """
+    rd = wr = 0
+    for name, io in psutil.disk_io_counters(perdisk=True).items():
+        if name.startswith(_VIRTUAL_DISKS) or not os.path.exists(
+            "/sys/block/%s/device" % name
+        ):
+            continue  # virtual device or a partition
+        rd += io.read_bytes
+        wr += io.write_bytes
+    return [rd, wr]
 
 
 def _temps_sysfs():
@@ -119,7 +162,11 @@ def _parse_temps(raw):
     }
     for chip, entries in raw.items():
         chip_l = chip.lower()
-        if "coretemp" in chip_l:
+        if chip_l in ("k10temp", "zenpower"):  # AMD: Tctl/Tdie ~ package
+            for label, val in entries:
+                if label.lower() in ("tctl", "tdie") or temps["cpu_package"] is None:
+                    temps["cpu_package"] = val
+        elif "coretemp" in chip_l:
             cores = []
             for label, val in entries:
                 if "package" in label.lower():
@@ -155,13 +202,39 @@ def _first_fan(raw):
     return None
 
 
-def _primary_iface(counters):
-    """Pick the busiest non-loopback interface that moved recently."""
+def _default_route_iface():
+    """Interface carrying the IPv4 default route (lowest metric wins)."""
+    best, best_metric = None, None
+    try:
+        with open("/proc/net/route") as fh:
+            next(fh)  # header
+            for line in fh:
+                f = line.split()
+                if len(f) > 6 and f[1] == "00000000" and int(f[3], 16) & 0x1:
+                    metric = int(f[6])
+                    if best_metric is None or metric < best_metric:
+                        best, best_metric = f[0], metric
+    except Exception:
+        pass
+    return best
+
+
+def _primary_iface(counters):  # counters: {name: [bytes_recv, bytes_sent]}
+    """The default-route interface, else the busiest physical-looking one.
+
+    Total bytes since boot is only a fallback: it would keep showing an
+    old ethernet link after switching to Wi-Fi.
+    """
+    iface = _default_route_iface()
+    if iface and iface in counters:
+        return iface
     best, best_bytes = None, -1
     for name, io in counters.items():
-        if name == "lo" or name.startswith(("docker", "veth", "br-")):
+        if name == "lo" or name.startswith(
+            ("docker", "veth", "br-", "virbr", "tun", "tap", "wg", "tailscale")
+        ):
             continue
-        total = getattr(io, "bytes_recv", 0) + getattr(io, "bytes_sent", 0)
+        total = io[0] + io[1]  # [bytes_recv, bytes_sent]
         if total > best_bytes:
             best, best_bytes = name, total
     return best
@@ -172,7 +245,6 @@ def collect():
     data = {
         "host": socket.gethostname(),
         "cpu_model": _short_cpu_model(),
-        "gpu_name": _gpu_name(),
         "kernel": platform.release(),
         "ts": int(time.time()),
     }
@@ -180,22 +252,41 @@ def collect():
         data["error"] = "psutil is not installed"
         return data
 
-    # --- sampling window: CPU blocks ~0.35 s, net/disk are delta'd over it
-    try:
-        net_before = psutil.net_io_counters(pernic=True)
-    except Exception:
-        net_before = {}
-    try:
-        disk_before = psutil.disk_io_counters()
-    except Exception:
-        disk_before = None
+    # --- counters: delta against the previous run's snapshot, or, with
+    #     no usable snapshot, against one taken ~0.35 s ago
+    def snapshot():
+        snap = {"t": time.monotonic()}
+        try:
+            snap["cpu"] = _cpu_snapshot()
+        except Exception:
+            snap["cpu"] = []
+        try:
+            snap["net"] = {
+                k: [v.bytes_recv, v.bytes_sent]
+                for k, v in psutil.net_io_counters(pernic=True).items()
+            }
+        except Exception:
+            snap["net"] = {}
+        try:
+            snap["disk"] = _disk_snapshot()
+        except Exception:
+            snap["disk"] = None
+        return snap
 
-    t0 = time.monotonic()
+    prev = _load_state()
+    if prev is None:
+        prev = snapshot()
+        time.sleep(0.35)
+    cur = snapshot()
+    _save_state(cur)
+    dt = max(cur["t"] - float(prev["t"]), 0.01)
+
     try:
-        percpu = psutil.cpu_percent(interval=0.35, percpu=True)
+        percpu = _cpu_percent(prev.get("cpu") or [], cur["cpu"])
+        if len(percpu) != len(cur["cpu"]):  # CPU hot-plugged since last run
+            percpu = []
     except Exception:
         percpu = []
-    dt = max(time.monotonic() - t0, 0.01)
 
     data["cpu_percent"] = round(sum(percpu) / len(percpu), 1) if percpu else 0.0
     data["cpu_percpu"] = [round(float(x), 1) for x in percpu]
@@ -252,33 +343,25 @@ def collect():
         disk = {"total": du.total, "used": du.used, "free": du.free,
                 "percent": round(du.percent, 1),
                 "read_bps": None, "write_bps": None}
-        try:
-            disk_after = psutil.disk_io_counters()
-            if disk_before and disk_after:
-                disk["read_bps"] = max(
-                    0, int((disk_after.read_bytes - disk_before.read_bytes) / dt)
-                )
-                disk["write_bps"] = max(
-                    0, int((disk_after.write_bytes - disk_before.write_bytes) / dt)
-                )
-        except Exception:
-            pass
+        d0, d1 = prev.get("disk"), cur["disk"]
+        if d0 and d1:
+            disk["read_bps"] = max(0, int((d1[0] - d0[0]) / dt))
+            disk["write_bps"] = max(0, int((d1[1] - d0[1]) / dt))
         data["disk"] = disk
     except Exception:
         data["disk"] = None
 
     # --- network: primary interface rates
     try:
-        net_after = psutil.net_io_counters(pernic=True)
-        iface = _primary_iface(net_after)
+        n0, n1 = prev.get("net") or {}, cur["net"]
+        iface = _primary_iface(n1)
         net = {"iface": iface, "down_bps": 0, "up_bps": 0,
                "down_total": 0, "up_total": 0}
-        if iface and iface in net_before and iface in net_after:
-            before, after = net_before[iface], net_after[iface]
-            net["down_bps"] = max(0, int((after.bytes_recv - before.bytes_recv) / dt))
-            net["up_bps"] = max(0, int((after.bytes_sent - before.bytes_sent) / dt))
-            net["down_total"] = after.bytes_recv
-            net["up_total"] = after.bytes_sent
+        if iface in n1:
+            net["down_total"], net["up_total"] = n1[iface]
+            if iface in n0:
+                net["down_bps"] = max(0, int((n1[iface][0] - n0[iface][0]) / dt))
+                net["up_bps"] = max(0, int((n1[iface][1] - n0[iface][1]) / dt))
         data["net"] = net
     except Exception:
         data["net"] = None
@@ -317,23 +400,21 @@ def collect():
 
     # --- top processes by memory (instantaneous, no sampling needed)
     try:
+        total = (data.get("mem") or {}).get("total") or psutil.virtual_memory().total
         by_name = {}
-        for p in psutil.process_iter(["name", "memory_percent", "memory_info"]):
+        for p in psutil.process_iter(["name", "memory_info"]):
             try:
                 info = p.info
                 rss = info["memory_info"].rss if info.get("memory_info") else 0
-                if rss and info.get("memory_percent"):
-                    agg = by_name.setdefault(
-                        info["name"], {"name": info["name"], "mem_percent": 0.0, "rss": 0}
-                    )
-                    agg["rss"] += int(rss)
-                    agg["mem_percent"] += float(info["memory_percent"])
+                if rss and info.get("name"):
+                    by_name[info["name"]] = by_name.get(info["name"], 0) + int(rss)
             except Exception:
                 continue
-        procs = sorted(by_name.values(), key=lambda x: x["rss"], reverse=True)
-        for proc in procs:
-            proc["mem_percent"] = round(proc["mem_percent"], 1)
-        data["top"] = procs[:4]
+        top = sorted(by_name.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        data["top"] = [
+            {"name": n, "rss": rss, "mem_percent": round(rss / total * 100, 1)}
+            for n, rss in top
+        ]
     except Exception:
         data["top"] = []
 
